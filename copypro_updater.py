@@ -76,18 +76,30 @@ def launch_app_normally(executable: Path) -> None:
     subprocess.Popen([str(executable)], cwd=str(executable.parent))
 
 
-def wait_for_process(pid: int, timeout: int = 45) -> None:
+def process_running(pid: int) -> bool:
+    result = subprocess.run(
+        ["tasklist", "/FI", f"PID eq {pid}", "/NH"],
+        capture_output=True,
+        text=True,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+    )
+    return str(pid) in (result.stdout or "")
+
+
+def wait_for_process(pid: int, timeout: int = 90) -> None:
     deadline = time.time() + timeout
     while time.time() < deadline:
-        result = subprocess.run(
-            ["tasklist", "/FI", f"PID eq {pid}", "/NH"],
-            capture_output=True,
-            text=True,
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-        )
-        if str(pid) not in result.stdout:
-            return
+        if not process_running(pid):
+            # Brief settle so file handles can release.
+            time.sleep(0.6)
+            if not process_running(pid):
+                return
         time.sleep(0.4)
+    if process_running(pid):
+        raise TimeoutError(
+            f"CopyPro Tools (PID {pid}) is still running after {timeout}s. "
+            "Close it and try the update again."
+        )
 
 
 def find_payload_root(extract_dir: Path, exe_name: str) -> Path:

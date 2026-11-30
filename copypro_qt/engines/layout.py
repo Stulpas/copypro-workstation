@@ -341,7 +341,10 @@ def page_specs(files, cols, rows, mode, duplex, back_path=None):
     return specs
 
 
-def _load_item(path, dpi, item_mm, bleed, grayscale, brightness, preview, rotation, pdf_source, fractions=None):
+def _load_item(
+    path, dpi, item_mm, bleed, grayscale, brightness, preview, rotation, pdf_source,
+    fractions=None, stretch=False,
+):
     page_no = None
     if pdf_source:
         path, page_no = pdf_source[0], pdf_source[1]
@@ -377,11 +380,16 @@ def _load_item(path, dpi, item_mm, bleed, grayscale, brightness, preview, rotati
         cropped = raw.crop(box)
         raw.close()
         raw = cropped
-    if raw.width and raw.height and (raw.width > raw.height) != (target[0] > target[1]):
+    # Stretch mode keeps the free-form crop and force-resizes; otherwise match orientation then fit.
+    if (
+        not stretch
+        and raw.width and raw.height
+        and (raw.width > raw.height) != (target[0] > target[1])
+    ):
         turned = raw.rotate(90, expand=True)
         raw.close()
         raw = turned
-    fitted = resize_pillow(raw, target, None, False)
+    fitted = resize_pillow(raw, target, None, bool(stretch))
     raw.close()
     if grayscale:
         gray = ImageOps.grayscale(fitted).convert("RGB")
@@ -618,6 +626,7 @@ def render_sheet(spec, assignments, back, preview=False, duplo_on=False):
         item = _load_item(
             path, dpi, (iw, ih), bleed, spec.get("grayscale"), spec.get("brightness", 100),
             preview, rotations.get(path, 0), sources.get(path), (spec.get("fractions") or {}).get(path),
+            stretch=bool(spec.get("stretch")),
         )
         try:
             tx = x0 + col * (iw + gap) - bleed

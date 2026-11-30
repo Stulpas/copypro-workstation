@@ -3265,32 +3265,49 @@ DEFAULT_PRINT_LAYOUTS = {
     "Document Photo": {"paper":"10×15 cm (102×152)","orientation":"Landscape","item_w":35.0,"item_h":45.0,"cols":4,"rows":2,"mode":"Repeat","duplex":False,"bleed":False,"bleed_mm":0.0,"spacing":2.0,"grayscale":False,"brightness":100,"dpi":300,"cut_marks":False,"cut_labels":False},
 }
 
+def print_layouts_path():
+    settings = load_app_settings()
+    path = str(settings.get("print_layouts_file") or "").strip()
+    return path or PRINT_LAYOUTS_FILE
+
+
 def load_print_layouts():
     import json
-    layouts = {k: dict(v) for k,v in DEFAULT_PRINT_LAYOUTS.items()}
+    layouts = {k: dict(v) for k, v in DEFAULT_PRINT_LAYOUTS.items()}
+    path = print_layouts_path()
     try:
-        if os.path.exists(PRINT_LAYOUTS_FILE):
-            with open(PRINT_LAYOUTS_FILE,"r",encoding="utf-8") as f:
-                saved=json.load(f)
-            if isinstance(saved,dict): layouts.update(saved)
-    except Exception: pass
+        if os.path.exists(path):
+            with open(path, "r", encoding="utf-8") as f:
+                saved = json.load(f)
+            if isinstance(saved, dict):
+                layouts.update(saved)
+        elif path != PRINT_LAYOUTS_FILE and os.path.exists(PRINT_LAYOUTS_FILE):
+            with open(PRINT_LAYOUTS_FILE, "r", encoding="utf-8") as f:
+                saved = json.load(f)
+            if isinstance(saved, dict):
+                layouts.update(saved)
+    except Exception:
+        pass
     return layouts
+
 
 def save_print_layouts(layouts):
     import json
+    path = print_layouts_path()
     try:
-        with open(PRINT_LAYOUTS_FILE,"w",encoding="utf-8") as f: json.dump(layouts,f,indent=2)
-    except Exception: pass
+        folder = os.path.dirname(os.path.abspath(path))
+        if folder:
+            os.makedirs(folder, exist_ok=True)
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(layouts, f, indent=2)
+    except Exception:
+        if path != PRINT_LAYOUTS_FILE:
+            try:
+                with open(PRINT_LAYOUTS_FILE, "w", encoding="utf-8") as f:
+                    json.dump(layouts, f, indent=2)
+            except Exception:
+                pass
 
-    def destroy(self):
-        try:
-            if getattr(self, "pil_img", None) is not None:
-                self.pil_img.close()
-                self.pil_img = None
-            self.tk_img = None
-        except Exception:
-            pass
-        super().destroy()
 
 class PrintCropCanvas(CropCanvas):
     def __init__(self,*args,**kwargs):
@@ -6187,6 +6204,7 @@ def _editable_paths():
     return {
         "codes_file": settings.get("codes_file", DEFAULT_CODES_FILE),
         "paper_sizes_file": settings.get("paper_sizes_file", DEFAULT_PAPER_SIZES_FILE),
+        "print_layouts_file": settings.get("print_layouts_file", PRINT_LAYOUTS_FILE),
     }
 
 def _copy_default_if_missing(destination, bundled_name):

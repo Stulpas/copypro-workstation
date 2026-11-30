@@ -97,6 +97,7 @@ class CounterWorkspace:
         search_box.addWidget(self.search)
         self.results = QListWidget()
         self.results.setMaximumHeight(150)
+        self.results.itemClicked.connect(self._insert_result)
         self.results.itemActivated.connect(self._insert_result)
         search_box.addWidget(self.results)
         left_layout.addWidget(search_card)
@@ -156,6 +157,12 @@ class CounterWorkspace:
             self._insert_result(self.results.item(0))
 
     def _target_edit(self):
+        # Prefer the focused empty/partial line, else first empty row, else add one.
+        if self.active_row is not None and not self.active_row.text().strip():
+            return self.active_row
+        empty = next((record["edit"] for record in self.rows if not record["edit"].text().strip()), None)
+        if empty is not None:
+            return empty
         if self.active_row is not None:
             return self.active_row
         if self.rows:
@@ -163,15 +170,25 @@ class CounterWorkspace:
         return self._add_row()
 
     def _insert_result(self, item):
+        if item is None:
+            return
         code = item.text().split()[0]
         edit = self._target_edit()
         current = edit.text().strip()
         if "*" in current:
-            amount = current.split("*", 1)[0]
+            amount = current.split("*", 1)[0].strip() or "1"
             edit.setText(f"{amount}*{code}")
+        elif current:
+            edit.setText(f"1*{code}")
         else:
-            edit.setText(code)
+            edit.setText(f"1*{code}")
+        self.active_row = edit
+        self.search.blockSignals(True)
+        self.search.clear()
+        self.search.blockSignals(False)
+        self.results.clear()
         edit.setFocus()
+        self._refresh()
 
     def _add_row(self, value=""):
         wrap = QFrame()

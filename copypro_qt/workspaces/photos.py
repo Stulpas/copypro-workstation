@@ -125,7 +125,9 @@ class _Card(QFrame):
         # Card chrome: 8px margins each side; keep width fixed so grid cells do not stretch.
         self.setFixedWidth(side + 16)
 
-    def show_image(self, image, aspect):
+    def show_image(self, image, aspect, stretch=False):
+        self.view.set_lock_aspect(not stretch, refit=False)
+        self.view.set_stretch_preview(stretch)
         self.view.set_preview(image, aspect, self.item.get("fractions"))
 
 
@@ -246,6 +248,8 @@ class PhotosWorkspace:
         self._sync_mark_style()
         self.grayscale = QCheckBox("Grayscale")
         self.stretch = QCheckBox("Stretch to fit")
+        self.stretch.setToolTip("Distort the crop to the exact paper size. Handles become free-form.")
+        self.stretch.toggled.connect(self._sync_stretch_mode)
         form.addWidget(group_card(
             "Bleed",
             self.bleed,
@@ -600,7 +604,11 @@ class PhotosWorkspace:
             if item["rotation"]:
                 from PySide6.QtGui import QTransform
                 image = image.transformed(QTransform().rotate(item["rotation"]))
-            card.show_image(image, aspect if aspect is not None else self._item_aspect(item))
+            card.show_image(
+                image,
+                aspect if aspect is not None else self._item_aspect(item),
+                stretch=self._stretch_on(),
+            )
 
         self._signals.append(run_bg(work, done, parent=self.canvas))
 
@@ -631,6 +639,18 @@ class PhotosWorkspace:
 
     def _store_crop(self, item, fractions):
         item["fractions"] = fractions
+
+    def _stretch_on(self):
+        return bool(getattr(self, "stretch", None) and self.stretch.isChecked())
+
+    def _sync_stretch_mode(self, _checked=False):
+        stretch = self._stretch_on()
+        for card in self._cards.values():
+            card.view.set_lock_aspect(not stretch, refit=not stretch)
+            card.view.set_stretch_preview(stretch)
+            if card.item.get("fractions") is not None:
+                card.item["fractions"] = card.view.fractions()
+            card.view.update()
 
     def _set_item_size(self, item, size_name):
         item["size_name"] = size_name
@@ -827,6 +847,33 @@ def _item_export_size(item, options):
     return target_px(size_name, options["dpi"], options.get("orientation", "Portrait"))[:2]
 
 
+def _norm_ext(value):
+    return str(value or "").lstrip(".").lower().replace("jpg", "jpeg")
+
+
+def _overwrite_dest(source_path, folder, base, ext, fmt, overwrite, suffix=""):
+    """Return (dest_path, remove_original_if_different)."""
+    original = os.path.abspath(source_path)
+    src_ext = os.path.splitext(original)[1]
+    if overwrite:
+        dest = original
+        if _norm_ext(src_ext) != _norm_ext(fmt):
+            dest = os.path.join(folder, f"{base}.{ext}")
+        return dest, dest != original
+    name = f"{base}{suffix}.{ext}" if suffix else f"{base}.{ext}"
+    return ct._unique(os.path.join(folder, name)), False
+
+
+def _remove_replaced(original, dest, should_remove):
+    if not should_remove or dest == original:
+        return
+    try:
+        if os.path.exists(original):
+            os.remove(original)
+    except Exception:
+        pass
+
+
 def _resize_batch(items, settings, options):
     fmt = options["fmt"]
     ext = "jpg" if fmt == "JPEG" else fmt.lower()
@@ -850,16 +897,22 @@ def _resize_batch(items, settings, options):
             else:
                 folder = resolve_dir(settings["mode"], item["path"], settings["folder"], settings["subfolder"])
                 last_dir = folder
-                base = os.path.splitext(os.path.basename(item["path"]))[0]
+                original = item["path"]
+                base = os.path.splitext(os.path.basename(original))[0]
+                # PDF page exports never overwrite the source document.
+                can_replace = settings["overwrite"] and item["page"] is None
                 if item["page"] is not None:
                     base = f"{base}_page{item['page'] + 1}"
-                suffix = "_bleed" if options["bleed"] else "_resized"
-                dest = ct._unique(os.path.join(folder, f"{base}{suffix}.{ext}"))
+                suffix = "" if can_replace else ("_bleed" if options["bleed"] else "_resized")
+                dest, remove_original = _overwrite_dest(
+                    original, folder, base, ext, fmt, can_replace, suffix,
+                )
                 kwargs = {"dpi": (options["dpi"], options["dpi"])}
                 if fmt == "JPEG":
                     kwargs["quality"] = options["quality"]
                 image.save(dest, fmt, **kwargs)
                 image.close()
+                _remove_replaced(original, dest, remove_original)
             done += 1
         except Exception as exc:
             errors.append(f"{item['label']}: {exc}")
@@ -910,6 +963,7 @@ def _convert_batch(paths, settings, options):
                 for index, image in enumerate(images):
                     base = os.path.splitext(os.path.basename(path))[0]
                     name = base if len(images) == 1 else f"{base}_p{index + 1:03d}"
+                    # Never overwrite a PDF/Pages document with a single raster page.
                     dest = ct._unique(os.path.join(folder, f"{name}.{ext}"))
                     ct._save(ct._prepare_img(image, fmt, bg), dest, fmt, options["quality"], options["lossless"])
                     last = folder
@@ -918,8 +972,11 @@ def _convert_batch(paths, settings, options):
                 image = imaging.open_for_convert(path)
                 folder = resolve_dir(settings["mode"], path, settings["folder"], settings["subfolder"])
                 base = os.path.splitext(os.path.basename(path))[0]
-                dest = path if settings["overwrite"] else ct._unique(os.path.join(folder, f"{base}.{ext}"))
+                dest, remove_original = _overwrite_dest(
+                    path, folder, base, ext, fmt, settings["overwrite"],
+                )
                 ct._save(ct._prepare_img(image, fmt, bg), dest, fmt, options["quality"], options["lossless"])
+                _remove_replaced(path, dest, remove_original)
                 last = folder
                 done += 1
         except Exception as exc:

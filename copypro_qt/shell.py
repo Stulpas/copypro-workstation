@@ -150,6 +150,7 @@ class Workstation(QMainWindow):
         if ct.DATA_LOAD_ERROR:
             self.report(ct.DATA_LOAD_ERROR)
         QShortcut(QKeySequence.Open, self, self._add_files)
+        QTimer.singleShot(900, self._maybe_prompt_print_layouts)
         QTimer.singleShot(1800, lambda: self._check_for_updates(manual=False))
 
     def _build(self):
@@ -343,24 +344,71 @@ class Workstation(QMainWindow):
         if paths:
             self._give_files(paths)
 
+    def _reload_impose_layouts(self):
+        page = self._pages.get("impose")
+        if page is not None and hasattr(page, "reload_print_layouts"):
+            page.reload_print_layouts()
+
+    def _set_print_layouts_file(self, path, mark_prompted=True):
+        data = ct.load_app_settings()
+        path = str(path or "").strip()
+        if path:
+            data["print_layouts_file"] = path
+        else:
+            data.pop("print_layouts_file", None)
+        if mark_prompted:
+            data["print_layouts_prompted"] = True
+        ct.save_app_settings(data)
+        self._reload_impose_layouts()
+
+    def _maybe_prompt_print_layouts(self):
+        data = ct.load_app_settings()
+        if data.get("print_layouts_prompted"):
+            return
+        reply = QMessageBox.question(
+            self,
+            "Print layout presets",
+            "Use a shared print_layouts.json file for this shop?\n\n"
+            "Choose Yes to pick a network file every PC can share "
+            "(same idea as product codes). Choose No to keep local presets.",
+            QMessageBox.Yes | QMessageBox.No,
+            QMessageBox.Yes,
+        )
+        if reply == QMessageBox.Yes:
+            chosen, _sel = QFileDialog.getOpenFileName(
+                self,
+                "Choose shared print_layouts.json",
+                "",
+                "JSON (*.json);;All files (*)",
+            )
+            if chosen:
+                self._set_print_layouts_file(chosen, mark_prompted=True)
+                self.report(f"Print layouts: {chosen}")
+                return
+        self._set_print_layouts_file(data.get("print_layouts_file", ""), mark_prompted=True)
+
     def _settings(self):
         from PySide6.QtWidgets import QDialog, QFormLayout
         dialog = QDialog(self)
         dialog.setWindowTitle("Duomenų failų nustatymai")
-        dialog.resize(640, 220)
+        dialog.resize(640, 280)
         layout = QVBoxLayout(dialog)
         layout.addWidget(section("Duomenų failai"))
         paths = ct._editable_paths()
         fields = {}
         form = QFormLayout()
-        labels = (("codes_file", "Prekių ir paslaugų kodai"), ("paper_sizes_file", "Popieriaus dydžiai"))
-        for key, title in labels:
+        labels = (
+            ("codes_file", "Prekių ir paslaugų kodai", "Excel (*.xlsx *.xlsm);;CSV (*.csv)"),
+            ("paper_sizes_file", "Popieriaus dydžiai", "Excel (*.xlsx *.xlsm);;CSV (*.csv)"),
+            ("print_layouts_file", "Print layout presets", "JSON (*.json);;All files (*)"),
+        )
+        for key, title, filters in labels:
             row = QHBoxLayout()
             edit = QLineEdit(paths.get(key, ""))
             browse = button("Pasirinkti…", "secondary")
 
-            def pick(target=edit):
-                chosen, _sel = QFileDialog.getOpenFileName(dialog, "Pasirinkti Excel failą", "", "Excel (*.xlsx *.xlsm);;CSV (*.csv)")
+            def pick(target=edit, title_text=title, file_filter=filters):
+                chosen, _sel = QFileDialog.getOpenFileName(dialog, title_text, "", file_filter)
                 if chosen:
                     target.setText(chosen)
 
@@ -380,17 +428,21 @@ class Workstation(QMainWindow):
         def save_reload():
             data = ct.load_app_settings()
             data.update({key: edit.text().strip() for key, edit in fields.items()})
+            data["print_layouts_prompted"] = True
             ct.save_app_settings(data)
             try:
                 result = ct.reload_editable_data()
             except Exception as exc:
                 QMessageBox.critical(dialog, "Klaida", str(exc))
                 return
+            self._reload_impose_layouts()
+            layouts_path = ct.print_layouts_path()
             QMessageBox.information(
                 dialog, "Išsaugota",
-                "Duomenys įkelti tik iš šių Excel failų:\n\n"
+                "Duomenys įkelti iš:\n\n"
                 f"Kodai: {result['codes_file']}\n"
-                f"Popieriaus dydžiai: {result['paper_sizes_file']}\n\n"
+                f"Popieriaus dydžiai: {result['paper_sizes_file']}\n"
+                f"Print layouts: {layouts_path}\n\n"
                 f"Kodų: {result['code_count']}\n"
                 f"Plataus formato eilučių: {result['wide_format_count']}\n"
                 f"Popieriaus dydžių: {result['paper_size_count']}",
@@ -430,6 +482,8 @@ class Workstation(QMainWindow):
                             self, "Update check failed",
                             f"Could not check for updates.\n\n{error}",
                         )
+                    else:
+                        self.report(f"Update check failed: {error}")
                     return
                 if not release:
                     if manual:

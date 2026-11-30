@@ -179,13 +179,14 @@ def ensure_installed_in_appdata() -> bool:
         return False
 
 
-def fetch_latest_release(timeout: int = 12) -> dict[str, Any] | None:
+def fetch_latest_release(timeout: int = 12) -> dict[str, Any]:
+    """Return release info. Raises RuntimeError when the zip asset is missing."""
     config = load_update_config()
     owner = str(config.get("github_owner", "")).strip()
     repository = str(config.get("github_repository", "")).strip()
     asset_name = str(config.get("asset_name", RELEASE_ASSET_NAME)).strip()
     if not owner or owner == "CHANGE_ME" or not repository:
-        return None
+        raise RuntimeError("Update repository is not configured.")
     url = f"https://api.github.com/repos/{owner}/{repository}/releases/latest"
     request = urllib.request.Request(
         url,
@@ -198,14 +199,20 @@ def fetch_latest_release(timeout: int = 12) -> dict[str, Any] | None:
         release = json.loads(response.read().decode("utf-8"))
     version = str(release.get("tag_name", "")).strip().lstrip("v")
     if not version:
-        return None
+        raise RuntimeError("Latest GitHub release has no version tag.")
     download_url = None
+    asset_names = []
     for asset in release.get("assets", []):
-        if asset.get("name") == asset_name:
+        name = str(asset.get("name") or "")
+        if name:
+            asset_names.append(name)
+        if name == asset_name:
             download_url = asset.get("browser_download_url")
-            break
     if not download_url:
-        return None
+        listed = ", ".join(asset_names) if asset_names else "(none)"
+        raise RuntimeError(
+            f"Release v{version} has no '{asset_name}' asset. Found: {listed}"
+        )
     return {
         "version": version,
         "download_url": download_url,
@@ -215,15 +222,37 @@ def fetch_latest_release(timeout: int = 12) -> dict[str, Any] | None:
     }
 
 
+def update_app_dir() -> Path:
+    """Prefer the running LocalAppData install; fall back to INSTALL_DIR."""
+    current = _runtime_dir()
+    try:
+        if current == INSTALL_DIR or current.resolve() == INSTALL_DIR.resolve():
+            return INSTALL_DIR
+    except Exception:
+        pass
+    try:
+        current.resolve().relative_to(LOCAL_ROOT.resolve())
+        if (current / Path(sys.executable).name).exists() or IS_FROZEN:
+            return current
+    except Exception:
+        pass
+    return INSTALL_DIR
+
+
 def check_for_update_async(callback) -> None:
     def worker() -> None:
         try:
+            local = current_version()
             release = fetch_latest_release()
-            if release and is_newer_version(release["version"]):
+            remote = release["version"]
+            if is_newer_version(remote, local):
+                _log(f"Update available: local={local} remote={remote}")
                 callback(release, None)
             else:
+                _log(f"Up to date: local={local} remote={remote}")
                 callback(None, None)
         except Exception as exc:
+            _log(f"Update check failed: {exc}")
             callback(None, exc)
     threading.Thread(target=worker, daemon=True).start()
 
@@ -244,10 +273,12 @@ def launch_updater(release: dict[str, Any]) -> None:
             "CopyPro Updater.exe was not found. Build the release with the updater included."
         )
 
+    app_dir = update_app_dir()
+    _log(f"Launching updater for {release.get('version')} into {app_dir}")
     arguments = [
         "--pid", str(os.getpid()),
         "--url", str(release["download_url"]),
-        "--app-dir", str(INSTALL_DIR),
+        "--app-dir", str(app_dir),
         "--exe-name", Path(sys.executable).name,
         "--version", str(release["version"]),
     ]

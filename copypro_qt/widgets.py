@@ -344,7 +344,7 @@ def ingest_paths(paths, existing):
 
 
 class CropView(QWidget):
-    """Aspect-locked crop. Fractions stay resolution-independent."""
+    """Crop preview. Aspect lock is optional so stretch mode can free-form resize."""
 
     cropChanged = Signal(tuple)
     previewZoom = Signal(int)
@@ -358,7 +358,25 @@ class CropView(QWidget):
         self._image = QImage()
         self._fractions = (0.0, 0.0, 1.0, 1.0)
         self._aspect = 1.0
+        self._lock_aspect = True
+        self._stretch_preview = False
         self._drag = None
+
+    def set_lock_aspect(self, locked, refit=True):
+        locked = bool(locked)
+        if locked == self._lock_aspect:
+            return
+        self._lock_aspect = locked
+        if locked and refit and not self._image.isNull():
+            fr = refit_fractions(self._fractions, self._image.width(), self._image.height(), self._aspect)
+            if fr != self._fractions:
+                self._fractions = fr
+                self.cropChanged.emit(fr)
+        self.update()
+
+    def set_stretch_preview(self, enabled):
+        self._stretch_preview = bool(enabled)
+        self.update()
 
     def set_preview(self, image, aspect, fractions=None):
         previous_aspect = self._aspect
@@ -368,16 +386,19 @@ class CropView(QWidget):
         self._aspect = new_aspect
         if fractions:
             fr = tuple(fractions)
-            if aspect_changed and not self._image.isNull():
+            if aspect_changed and self._lock_aspect and not self._image.isNull():
                 fr = refit_fractions(fr, self._image.width(), self._image.height(), self._aspect)
                 self._fractions = fr
                 self.cropChanged.emit(fr)
             else:
                 self._fractions = fr
         elif not self._image.isNull():
-            self._fractions = fit_box(
-                self._image.width(), self._image.height(), max(1, int(self._aspect * 1000)), 1000,
-            )
+            if self._lock_aspect:
+                self._fractions = fit_box(
+                    self._image.width(), self._image.height(), max(1, int(self._aspect * 1000)), 1000,
+                )
+            else:
+                self._fractions = (0.0, 0.0, 1.0, 1.0)
         self.update()
 
     def fractions(self):
@@ -399,6 +420,21 @@ class CropView(QWidget):
         )
         return ox, oy, dw, dh, rect
 
+    def _target_frame(self):
+        """Destination rectangle with the export aspect, fitted inside the widget."""
+        aspect = max(0.05, self._aspect)
+        width = self.width() - 16
+        height = self.height() - 16
+        if width <= 0 or height <= 0:
+            return self.rect().adjusted(4, 4, -4, -4)
+        if width / max(1, height) > aspect:
+            tw = max(8, int(height * aspect))
+            th = max(8, height)
+        else:
+            tw = max(8, width)
+            th = max(8, int(width / aspect))
+        return QRect((self.width() - tw) // 2, (self.height() - th) // 2, tw, th)
+
     def paintEvent(self, _event):
         painter = QPainter(self)
         painter.fillRect(self.rect(), QColor("#12121A"))
@@ -409,16 +445,36 @@ class CropView(QWidget):
             painter.end()
             return
         ox, oy, dw, dh, rect = geo
-        painter.drawImage(QRect(ox, oy, dw, dh), self._image)
-        painter.fillRect(self.rect(), QColor(0, 0, 0, 90))
-        painter.setClipRect(rect)
-        painter.drawImage(QRect(ox, oy, dw, dh), self._image)
-        painter.setClipping(False)
-        painter.setPen(QPen(QColor("#5B6BFF"), 2))
-        painter.drawRect(rect)
-        painter.setBrush(QColor("#5B6BFF"))
-        for corner in (rect.topLeft(), rect.topRight(), rect.bottomLeft(), rect.bottomRight()):
-            painter.drawRect(corner.x() - 4, corner.y() - 4, 8, 8)
+        if self._stretch_preview:
+            frame = self._target_frame()
+            painter.fillRect(self.rect(), QColor(0, 0, 0, 90))
+            left, top, right, bottom = self._fractions
+            src = QRect(
+                int(left * self._image.width()),
+                int(top * self._image.height()),
+                max(1, int((right - left) * self._image.width())),
+                max(1, int((bottom - top) * self._image.height())),
+            )
+            painter.drawImage(frame, self._image, src)
+            painter.setPen(QPen(QColor("#5B6BFF"), 2))
+            painter.drawRect(frame)
+            painter.setBrush(QColor("#5B6BFF"))
+            for corner in (frame.topLeft(), frame.topRight(), frame.bottomLeft(), frame.bottomRight()):
+                painter.drawRect(corner.x() - 4, corner.y() - 4, 8, 8)
+            painter.setBrush(Qt.NoBrush)
+            painter.setPen(QPen(QColor("#F3F4F6"), 1, Qt.DashLine))
+            painter.drawRect(rect)
+        else:
+            painter.drawImage(QRect(ox, oy, dw, dh), self._image)
+            painter.fillRect(self.rect(), QColor(0, 0, 0, 90))
+            painter.setClipRect(rect)
+            painter.drawImage(QRect(ox, oy, dw, dh), self._image)
+            painter.setClipping(False)
+            painter.setPen(QPen(QColor("#5B6BFF"), 2))
+            painter.drawRect(rect)
+            painter.setBrush(QColor("#5B6BFF"))
+            for corner in (rect.topLeft(), rect.topRight(), rect.bottomLeft(), rect.bottomRight()):
+                painter.drawRect(corner.x() - 4, corner.y() - 4, 8, 8)
         painter.end()
 
     def _hit(self, pos):
@@ -464,6 +520,17 @@ class CropView(QWidget):
         self.update()
 
     def _resize(self, mode, left, top, right, bottom, dx, dy):
+        if not self._lock_aspect:
+            if "w" in mode:
+                left = min(max(0.0, left + dx), right - 0.05)
+            if "e" in mode:
+                right = max(min(1.0, right + dx), left + 0.05)
+            if "n" in mode:
+                top = min(max(0.0, top + dy), bottom - 0.05)
+            if "s" in mode:
+                bottom = max(min(1.0, bottom + dy), top + 0.05)
+            self._fractions = (left, top, right, bottom)
+            return
         aspect = self._aspect
         if mode == "se":
             anchor = (left, top)
@@ -531,6 +598,13 @@ class CropView(QWidget):
     def _scale_crop(self, factor):
         left, top, right, bottom = self._fractions
         cx, cy = (left + right) / 2, (top + bottom) / 2
+        if not self._lock_aspect:
+            width = max(0.08, min(1.0, (right - left) * factor))
+            height = max(0.08, min(1.0, (bottom - top) * factor))
+            left = min(max(0.0, cx - width / 2), 1 - width)
+            top = min(max(0.0, cy - height / 2), 1 - height)
+            self._fractions = (left, top, left + width, top + height)
+            return
         width = max(0.08, min(1.0, (right - left) * factor))
         ratio = self._image.width() / max(1.0, self._image.height())
         height = width * ratio / max(0.05, self._aspect)

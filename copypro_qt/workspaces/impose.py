@@ -491,7 +491,13 @@ class _CropColumn(QScrollArea):
                 for child in frame.findChildren(QLabel):
                     child.setMaximumWidth(side)
 
-    def show_image(self, key, image, aspect, fractions):
+    def set_stretch_mode(self, stretch):
+        stretch = bool(stretch)
+        for view in self.cards.values():
+            view.set_lock_aspect(not stretch, refit=not stretch)
+            view.set_stretch_preview(stretch)
+
+    def show_image(self, key, image, aspect, fractions, stretch=False):
         view = self.cards.get(key)
         if view is None:
             return
@@ -499,6 +505,8 @@ class _CropColumn(QScrollArea):
         self._native[key] = native
         height = max(40, int(self._side / max(0.2, native)))
         view.setFixedSize(self._side, height)
+        view.set_lock_aspect(not stretch, refit=False)
+        view.set_stretch_preview(stretch)
         view.set_preview(image, aspect, fractions)
 
     def select(self, key):
@@ -778,12 +786,14 @@ class _CropGrid(QScrollArea):
         self.grid.setColumnStretch(self.cols, 1)
         self.grid.setRowStretch((len(jobs) + self.cols - 1) // self.cols, 1)
 
-    def show_image(self, key, image, aspect, fractions):
+    def show_image(self, key, image, aspect, fractions, stretch=False):
         view = self.cards.get(key)
         if view is None:
             return
         side, height = getattr(self, "_tile", (view.width() or 220, view.height() or 160))
         view.setFixedSize(side, height)
+        view.set_lock_aspect(not stretch, refit=False)
+        view.set_stretch_preview(stretch)
         view.set_preview(image, aspect, fractions)
 
 
@@ -1302,6 +1312,9 @@ class ImposeWorkspace:
         self.chain_row, self.chain_btn = _switch_row("Keep proportions")
         self.chain_btn.setToolTip("Keep item proportions (match first photo)")
         self.chain_btn.toggled.connect(self._toggle_proportional)
+        self.stretch_row, self.stretch_btn = _switch_row("Stretch to fit")
+        self.stretch_btn.setToolTip("Distort each crop to the exact item size. Crop handles become free-form.")
+        self.stretch_btn.toggled.connect(self._toggle_stretch)
 
         self.cols = QSpinBox()
         self.cols.setRange(1, 40)
@@ -1356,8 +1369,9 @@ class ImposeWorkspace:
             "Item & grid",
             _labeled("Page size", self.item_preset),
             pair(_labeled("W", self.item_w), _labeled("H", self.item_h)),
-            self.chain_row,
             pair(_labeled("Columns", self.cols), _labeled("Rows", self.rows)),
+            self.chain_row,
+            self.stretch_row,
         ))
         form.addWidget(group_card(
             "Layout type",
@@ -1837,7 +1851,20 @@ class ImposeWorkspace:
         self._schedule()
 
     def on_show(self):
+        self.reload_print_layouts()
         self._schedule()
+
+    def reload_print_layouts(self):
+        if not hasattr(self, "layout_preset"):
+            return
+        current = self.layout_preset.currentText()
+        self.print_layouts = ct.load_print_layouts()
+        self.layout_preset.blockSignals(True)
+        self.layout_preset.clear()
+        self.layout_preset.addItems(list(self.print_layouts))
+        if current in self.print_layouts:
+            self.layout_preset.setCurrentText(current)
+        self.layout_preset.blockSignals(False)
 
     def on_tray(self):
         return
@@ -1920,10 +1947,13 @@ class ImposeWorkspace:
             return
         side = self._source_side()
         self.sources.set_card_side(side, self.sources._aspect)
+        stretch = self._stretch_on()
         for key, view in self.sources.cards.items():
             image = self._thumbs.get(key)
             if image is not None and not image.isNull():
                 aspect = self._crop_aspect_for(image)
+                view.set_lock_aspect(not stretch, refit=False)
+                view.set_stretch_preview(stretch)
                 view.set_preview(image, aspect, self.fractions.get(key))
 
     def _expand_crop(self, key, on_applied=None):
@@ -1942,6 +1972,9 @@ class ImposeWorkspace:
         scroll.setFrameShape(QFrame.NoFrame)
         view = CropView()
         aspect = self._crop_aspect_for(image)
+        stretch = self._stretch_on()
+        view.set_lock_aspect(not stretch, refit=False)
+        view.set_stretch_preview(stretch)
         view.set_preview(image, aspect, self.fractions.get(key))
         scroll.setWidget(view)
 
@@ -1984,7 +2017,9 @@ class ImposeWorkspace:
         if dialog.exec() != QDialog.Accepted:
             return
         self.fractions[key] = view.fractions()
-        self.sources.show_image(key, image, aspect, self.fractions[key])
+        self.sources.show_image(
+            key, image, aspect, self.fractions[key], stretch=self._stretch_on(),
+        )
         if on_applied is not None:
             on_applied(key, self.fractions[key])
         self._schedule()
@@ -2003,6 +2038,7 @@ class ImposeWorkspace:
         scale = [1.0]
         base_side = 260
         zoom_label = muted("100%")
+        stretch = self._stretch_on()
 
         def current_side():
             return max(160, min(720, int(base_side * scale[0])))
@@ -2010,7 +2046,9 @@ class ImposeWorkspace:
         def on_crop(key, fractions):
             self.fractions[key] = fractions
             thumb = self._thumbs.get(key, QImage())
-            self.sources.show_image(key, thumb, self._crop_aspect_for(thumb), fractions)
+            self.sources.show_image(
+                key, thumb, self._crop_aspect_for(thumb), fractions, stretch=stretch,
+            )
 
         def fill_grid():
             grid.rebuild(
@@ -2019,7 +2057,10 @@ class ImposeWorkspace:
             )
             for key, image in self._thumbs.items():
                 if image is not None and not image.isNull():
-                    grid.show_image(key, image, self._crop_aspect_for(image), self.fractions.get(key))
+                    grid.show_image(
+                        key, image, self._crop_aspect_for(image), self.fractions.get(key),
+                        stretch=stretch,
+                    )
 
         def nudge_zoom(direction):
             step = 1.2 if direction > 0 else 1 / 1.2
@@ -2031,7 +2072,10 @@ class ImposeWorkspace:
             self._rotate_source(key, delta)
             image = self._thumbs.get(key)
             if image is not None and not image.isNull():
-                grid.show_image(key, image, self._crop_aspect_for(image), self.fractions.get(key))
+                grid.show_image(
+                    key, image, self._crop_aspect_for(image), self.fractions.get(key),
+                    stretch=stretch,
+                )
 
         def on_remove(key):
             self._remove_job(key)
@@ -2041,7 +2085,9 @@ class ImposeWorkspace:
             def applied(k, fractions):
                 image = self._thumbs.get(k)
                 if image is not None and not image.isNull():
-                    grid.show_image(k, image, self._crop_aspect_for(image), fractions)
+                    grid.show_image(
+                        k, image, self._crop_aspect_for(image), fractions, stretch=stretch,
+                    )
 
             self._expand_crop(key, on_applied=applied)
 
@@ -2130,7 +2176,9 @@ class ImposeWorkspace:
                 if thumb is not None and not thumb.isNull():
                     self.sources.show_image(
                         key, thumb, self._crop_aspect_for(thumb), self.fractions.get(key),
+                        stretch=self._stretch_on(),
                     )
+            self.sources.set_stretch_mode(self._stretch_on())
         show = self.mode.currentIndex() != self._CUT and bool(jobs)
         self.source_visible = show
         self.shell.set_source_visible(show)
@@ -2167,7 +2215,9 @@ class ImposeWorkspace:
             if self.mode.currentIndex() == self._BOOKLET:
                 self.page_list.set_jobs(self.jobs, self._thumbs)
             else:
-                self.sources.show_image(key, image, aspect, self.fractions.get(key))
+                self.sources.show_image(
+                    key, image, aspect, self.fractions.get(key), stretch=self._stretch_on(),
+                )
 
         self._signals.append(run_bg(work, done, parent=self.canvas))
 
@@ -2244,6 +2294,21 @@ class ImposeWorkspace:
             return width * 25.4 / dpi, height * 25.4 / dpi
         except Exception:
             return None
+
+    def _toggle_stretch(self, _checked=False):
+        self._sync_stretch_crops()
+        self._schedule()
+
+    def _stretch_on(self):
+        return bool(getattr(self, "stretch_btn", None) and self.stretch_btn.isChecked())
+
+    def _sync_stretch_crops(self):
+        stretch = self._stretch_on()
+        if hasattr(self, "sources"):
+            self.sources.set_stretch_mode(stretch)
+            for key, view in self.sources.cards.items():
+                if key in self.fractions:
+                    self.fractions[key] = view.fractions()
 
     def _toggle_proportional(self, linked):
         if linked:
@@ -2329,6 +2394,7 @@ class ImposeWorkspace:
             "sources": sources_of(self.jobs),
             "rotations": dict(self.rotations),
             "fractions": dict(self.fractions),
+            "stretch": self.stretch_btn.isChecked(),
             "duplo": dict(self.duplo),
         }
 
@@ -2678,6 +2744,7 @@ class ImposeWorkspace:
             "cut_mark_style": "in_bleed" if self.cut_in_bleed.isChecked() else "outside",
             "proportional": self.chain_btn.isChecked(),
             "proportion_ratio": self._proportion_ratio,
+            "stretch": self.stretch_btn.isChecked(),
             "duplo": dict(self.duplo),
         }
 
@@ -2716,6 +2783,9 @@ class ImposeWorkspace:
             self.chain_btn.blockSignals(False)
             if self.chain_btn.isChecked() and not self._proportion_ratio:
                 self._proportion_ratio = self.item_w.value() / max(0.1, self.item_h.value())
+            self.stretch_btn.blockSignals(True)
+            self.stretch_btn.setChecked(bool(data.get("stretch", False)))
+            self.stretch_btn.blockSignals(False)
             saved = data.get("duplo")
             if isinstance(saved, dict):
                 self.duplo.update(saved)
@@ -2723,6 +2793,7 @@ class ImposeWorkspace:
         finally:
             self._loading_layout = False
         if hasattr(self, "board"):
+            self._sync_stretch_crops()
             self._reorient_sources()
             self._schedule()
 
