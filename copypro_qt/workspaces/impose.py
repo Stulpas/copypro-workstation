@@ -47,7 +47,7 @@ from copypro_qt.engines import cutline as cut_engine
 from copypro_qt.engines import layout as layout_engine
 from copypro_qt.engines import polaroid as polaroid_engine
 from copypro_qt.legacy import ct
-from copypro_qt.media import expand, sources_of
+from copypro_qt.media import expand, premade_bleed_of, sources_of
 from copypro_qt.paper import paper_mm, paper_names, paper_size_raw
 from copypro_qt.widgets import (
     CropView, button, choose_files, choose_save, group_card, harden_value_widget, ingest_paths,
@@ -230,7 +230,13 @@ class _SheetBoard(QScrollArea):
 
     def set_zoom(self, zoom):
         self.zoom = max(0.5, min(3.0, zoom))
+        # Force a full redraw so stale scaled pixmaps are not left on screen.
+        self._cols = 0
+        self._placed = -1
+        self._width = 0
         self._apply()
+        self.viewport().update()
+        self.inner.update()
 
     def wheelEvent(self, event):
         if event.modifiers() & (Qt.ControlModifier | Qt.MetaModifier) and event.angleDelta().y():
@@ -323,11 +329,12 @@ class _SheetBoard(QScrollArea):
             self._ensure_cards()
             cols, width = self._layout_metrics()
             self._width = width
+            width = max(1, int(round(width)))
             for card, (label, image) in zip(self._cards, self._sheets):
                 card["caption"].setText(label)
                 pixmap = QPixmap.fromImage(image).scaledToWidth(width, Qt.SmoothTransformation)
                 card["picture"].setPixmap(pixmap)
-                card["picture"].setFixedSize(pixmap.size())
+                card["picture"].setFixedSize(pixmap.width(), pixmap.height())
             if cols != self._cols or len(self._sheets) != self._placed:
                 self._cols = cols
                 self._place(cols)
@@ -1326,6 +1333,8 @@ class ImposeWorkspace:
         self.rows.valueChanged.connect(self._schedule)
         self.lay_bleed = self._mm_spin(0, 50)
         self.spacing = self._mm_spin(0, 100)
+        self.bleed_hint = muted("")
+        self.bleed_hint.hide()
 
         self.lay_gray = QCheckBox("Grayscale")
         self.lay_gray.stateChanged.connect(self._schedule)
@@ -1382,6 +1391,7 @@ class ImposeWorkspace:
         form.addWidget(group_card(
             "Spacing & bleed",
             pair(_labeled("Spacing", self.spacing), _labeled("Bleed", self.lay_bleed)),
+            self.bleed_hint,
         ))
         form.addWidget(group_card(
             "Marks",
@@ -1886,6 +1896,9 @@ class ImposeWorkspace:
         self.shell.set_source_visible(False)
         self.board.set_sheets([])
         self.sheet_count.setText("0 sheets")
+        if hasattr(self, "bleed_hint"):
+            self.bleed_hint.clear()
+            self.bleed_hint.hide()
         self._schedule()
 
     def _add(self):
@@ -1895,8 +1908,31 @@ class ImposeWorkspace:
 
     def _reload_jobs(self):
         self.jobs = expand(self.files)
+        self._apply_detected_bleed()
         self._fill_sources()
         self._schedule()
+
+    def _apply_detected_bleed(self):
+        """Auto-fill Bleed (mm) from the first PDF with premade bleed boxes."""
+        detected = None
+        for job in self.jobs:
+            if job.get("premade_bleed") and job.get("detected_bleed_mm"):
+                detected = job["detected_bleed_mm"]
+                break
+        if not hasattr(self, "lay_bleed"):
+            return
+        if detected:
+            resolved = ct.resolve_bleed_mm(100, 100, detected_bleed_mm=detected)
+            value = float(resolved["uniform"])
+            self.lay_bleed.blockSignals(True)
+            self.lay_bleed.setValue(value)
+            self.lay_bleed.blockSignals(False)
+            if hasattr(self, "bleed_hint"):
+                self.bleed_hint.setText(f"Premade bleed from PDF · {value:g} mm")
+                self.bleed_hint.show()
+        elif hasattr(self, "bleed_hint"):
+            self.bleed_hint.clear()
+            self.bleed_hint.hide()
 
     def _layout_aspect(self):
         return max(0.05, self.item_w.value() / max(0.1, self.item_h.value()))
@@ -2123,6 +2159,7 @@ class ImposeWorkspace:
         self.rotations.pop(key, None)
         self.crops.pop(key, None)
         self._thumbs.pop(key, None)
+        self._apply_detected_bleed()
         self._fill_sources()
         self._schedule()
 
@@ -2395,6 +2432,7 @@ class ImposeWorkspace:
             "rotations": dict(self.rotations),
             "fractions": dict(self.fractions),
             "stretch": self.stretch_btn.isChecked(),
+            "premade_bleed": premade_bleed_of(self.jobs),
             "duplo": dict(self.duplo),
         }
 

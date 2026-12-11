@@ -1271,6 +1271,120 @@ class CropCanvas(tk.Canvas):
         return (l/iw, t/ih, r/iw, b/ih)
 
 # ── Bleed helper ─────────────────────────────────────────────────────────────
+def trim_safety_px(im, inset_px=2):
+    """Trim a fixed pixel margin off all four edges to drop AA / white fringe."""
+    inset = max(0, int(inset_px or 0))
+    if inset <= 0 or im is None:
+        return im
+    w, h = im.size
+    if w <= inset * 2 or h <= inset * 2:
+        return im
+    return im.crop((inset, inset, w - inset, h - inset))
+
+
+def _pt_to_mm(value):
+    return float(value) * 25.4 / 72.0
+
+
+def detect_pdf_bleed_mm(page):
+    """Return per-side bleed mm from PDF boxes, or None when no bleed is defined."""
+    try:
+        trim = page.trimbox
+        bleed = page.bleedbox
+        media = page.mediabox
+    except Exception:
+        return None
+    outer = bleed
+    try:
+        # Prefer a distinct BleedBox; otherwise MediaBox when it is larger than TrimBox.
+        if abs(bleed.width - trim.width) < 0.5 and abs(bleed.height - trim.height) < 0.5:
+            if abs(media.width - trim.width) < 0.5 and abs(media.height - trim.height) < 0.5:
+                return None
+            outer = media
+    except Exception:
+        return None
+    left = _pt_to_mm(trim.x0 - outer.x0)
+    top = _pt_to_mm(trim.y0 - outer.y0)
+    right = _pt_to_mm(outer.x1 - trim.x1)
+    bottom = _pt_to_mm(outer.y1 - trim.y1)
+    sides = (left, top, right, bottom)
+    if any(side < -0.05 for side in sides):
+        return None
+    sides = tuple(max(0.0, side) for side in sides)
+    if max(sides) < 0.1:
+        return None
+    return {
+        "left": round(sides[0], 3),
+        "top": round(sides[1], 3),
+        "right": round(sides[2], 3),
+        "bottom": round(sides[3], 3),
+    }
+
+
+def detect_pdf_path_bleed_mm(path, page_no=0):
+    """Open a PDF path and detect bleed on one page. Returns None on failure."""
+    try:
+        doc = fitz.open(path)
+    except Exception:
+        return None
+    try:
+        if page_no < 0 or page_no >= len(doc):
+            return None
+        return detect_pdf_bleed_mm(doc[page_no])
+    except Exception:
+        return None
+    finally:
+        doc.close()
+
+
+def resolve_bleed_mm(
+    file_w_mm,
+    file_h_mm,
+    manual_bleed_mm=0.0,
+    detected_bleed_mm=None,
+    target_trim_w_mm=None,
+    target_trim_h_mm=None,
+):
+    """Resolve per-side bleed and trim size from detected boxes or a uniform manual value."""
+    if isinstance(detected_bleed_mm, dict):
+        b_left = float(detected_bleed_mm.get("left") or 0)
+        b_top = float(detected_bleed_mm.get("top") or 0)
+        b_right = float(detected_bleed_mm.get("right") or 0)
+        b_bottom = float(detected_bleed_mm.get("bottom") or 0)
+    else:
+        value = max(0.0, float(manual_bleed_mm or 0))
+        b_left = b_top = b_right = b_bottom = value
+    file_w = max(0.1, float(file_w_mm or 0))
+    file_h = max(0.1, float(file_h_mm or 0))
+    trim_w = max(0.1, file_w - (b_left + b_right))
+    trim_h = max(0.1, file_h - (b_top + b_bottom))
+    scale_x = scale_y = 1.0
+    if target_trim_w_mm and target_trim_h_mm:
+        scale_x = float(target_trim_w_mm) / trim_w
+        scale_y = float(target_trim_h_mm) / trim_h
+    return {
+        "left": b_left,
+        "top": b_top,
+        "right": b_right,
+        "bottom": b_bottom,
+        "trim_w": trim_w,
+        "trim_h": trim_h,
+        "file_w": file_w,
+        "file_h": file_h,
+        "scale_xy": (scale_x, scale_y),
+        "uniform": round(max(b_left, b_top, b_right, b_bottom), 3),
+    }
+
+
+def _bleed_edge_strip(source, box, size):
+    """Crop an edge/corner strip and flip it; resize only when thinner than needed."""
+    tw, th = int(size[0]), int(size[1])
+    strip = source.crop(box)
+    if strip.size != (tw, th):
+        strip = strip.resize((tw, th), Image.Resampling.NEAREST)
+    return strip
+
+
 def add_bleed_and_marks(img,bleed_mm,dpi,crop_marks=True,mark_len_mm=5,
                         mark_gap_mm=2,bleed_mode="reflected",
                         bleed_color=(255,255,255),mark_style="outside"):
@@ -1281,6 +1395,8 @@ def add_bleed_and_marks(img,bleed_mm,dpi,crop_marks=True,mark_len_mm=5,
       in_bleed — short marks in the bleed at the trim, next to the print
     """
     bp=max(0,mm_to_px(bleed_mm,dpi)); iw,ih=img.size
+    # Do not safety-trim here — that shrinks an already-fitted target and makes
+    # preview trim guides look off-centre. Callers trim fringe before fit/resize.
     in_bleed = bool(crop_marks) and mark_style == "in_bleed" and bp > 0
     outside = bool(crop_marks) and not in_bleed
     extra=mm_to_px(mark_len_mm+mark_gap_mm+2,dpi) if outside else 0
@@ -1292,10 +1408,14 @@ def add_bleed_and_marks(img,bleed_mm,dpi,crop_marks=True,mark_len_mm=5,
     else:
         canvas.paste(source,(ox,oy))
         if bp:
-            left=source.crop((0,0,min(bp,iw),ih)).resize((bp,ih)).transpose(Image.FLIP_LEFT_RIGHT)
-            right=source.crop((max(0,iw-bp),0,iw,ih)).resize((bp,ih)).transpose(Image.FLIP_LEFT_RIGHT)
-            top=source.crop((0,0,iw,min(bp,ih))).resize((iw,bp)).transpose(Image.FLIP_TOP_BOTTOM)
-            bottom=source.crop((0,max(0,ih-bp),iw,ih)).resize((iw,bp)).transpose(Image.FLIP_TOP_BOTTOM)
+            left_w = min(bp, iw)
+            right_w = min(bp, iw)
+            top_h = min(bp, ih)
+            bottom_h = min(bp, ih)
+            left = _bleed_edge_strip(source, (0, 0, left_w, ih), (bp, ih)).transpose(Image.FLIP_LEFT_RIGHT)
+            right = _bleed_edge_strip(source, (max(0, iw - right_w), 0, iw, ih), (bp, ih)).transpose(Image.FLIP_LEFT_RIGHT)
+            top = _bleed_edge_strip(source, (0, 0, iw, top_h), (iw, bp)).transpose(Image.FLIP_TOP_BOTTOM)
+            bottom = _bleed_edge_strip(source, (0, max(0, ih - bottom_h), iw, ih), (iw, bp)).transpose(Image.FLIP_TOP_BOTTOM)
             canvas.paste(left,(ox-bp,oy)); canvas.paste(right,(ox+iw,oy))
             canvas.paste(top,(ox,oy-bp)); canvas.paste(bottom,(ox,oy+ih))
             corners=[
@@ -1305,7 +1425,8 @@ def add_bleed_and_marks(img,bleed_mm,dpi,crop_marks=True,mark_len_mm=5,
                 ((max(0,iw-bp),max(0,ih-bp),iw,ih),(ox+iw,oy+ih)),
             ]
             for box,pos in corners:
-                canvas.paste(source.crop(box).resize((bp,bp)).transpose(Image.ROTATE_180),pos)
+                corner = _bleed_edge_strip(source, box, (bp, bp)).transpose(Image.ROTATE_180)
+                canvas.paste(corner, pos)
     if outside:
         draw=ImageDraw.Draw(canvas); gap=mm_to_px(mark_gap_mm,dpi)
         mlen=mm_to_px(mark_len_mm,dpi); lw=max(1,mm_to_px(.25,dpi))
@@ -1348,9 +1469,14 @@ def add_crop_marks_only(img, dpi, mark_len_mm=5, mark_gap_mm=2):
 def apply_resizer_finishing(img,dpi,add_bleed,bleed_mm,crop_marks,
                               bleed_mode="reflected",bleed_color=(255,255,255),
                               mark_style="outside"):
+    source = trim_safety_px(img, 2) if (add_bleed and bleed_mm > 0) else img
     if add_bleed and bleed_mm>0:
-        return add_bleed_and_marks(img,bleed_mm,dpi,crop_marks,5,2,
+        finished = add_bleed_and_marks(source,bleed_mm,dpi,crop_marks,5,2,
                                    bleed_mode,bleed_color,mark_style)
+        if source is not img:
+            try: source.close()
+            except Exception: pass
+        return finished
     if crop_marks:return add_crop_marks_only(img,dpi,5,2)
     return img
 
@@ -4292,6 +4418,9 @@ class PrintLayoutTab(tk.Frame,DropMixin,CustomPaperSizeMixin):
             cached=self._preview_item_cache.get(key)
             if cached is not None:return cached
         img=self._processed(path,cc,target,preview)
+        trimmed=trim_safety_px(img,2)
+        if trimmed is not img:
+            img.close(); img=trimmed
         if img.width and img.height and (img.width>img.height)!=(target[0]>target[1]):
             rotated=img.rotate(90,expand=True); img.close(); img=rotated
         fitted=ImageOps.fit(img,target,method=(Image.Resampling.BILINEAR if preview else Image.Resampling.LANCZOS),centering=(.5,.5)); img.close(); img=fitted

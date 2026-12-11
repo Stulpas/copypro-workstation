@@ -341,9 +341,44 @@ def page_specs(files, cols, rows, mode, duplex, back_path=None):
     return specs
 
 
+def _finish_premade_bleed(raw, item_mm, bleed_mm, dpi, detected):
+    """Scale a premade-bleed page so trim matches item size; keep file bleed, skip reflect."""
+    file_w_mm = max(0.1, ct.px_to_mm(raw.width, dpi))
+    file_h_mm = max(0.1, ct.px_to_mm(raw.height, dpi))
+    resolved = ct.resolve_bleed_mm(
+        file_w_mm, file_h_mm,
+        manual_bleed_mm=bleed_mm,
+        detected_bleed_mm=detected,
+        target_trim_w_mm=item_mm[0],
+        target_trim_h_mm=item_mm[1],
+    )
+    sx, sy = resolved["scale_xy"]
+    new_w = max(1, int(round(raw.width * sx)))
+    new_h = max(1, int(round(raw.height * sy)))
+    scaled = raw.resize((new_w, new_h), Image.Resampling.LANCZOS)
+    tw = ct.mm_to_px(item_mm[0], dpi)
+    th = ct.mm_to_px(item_mm[1], dpi)
+    bp = max(0, ct.mm_to_px(float(bleed_mm or 0), dpi))
+    left_px = int(round(new_w * (resolved["left"] / resolved["file_w"])))
+    top_px = int(round(new_h * (resolved["top"] / resolved["file_h"])))
+    # Build the same outer size as reflected bleed: trim + bleed on each side.
+    out = Image.new("RGB", (tw + 2 * bp, th + 2 * bp), "white")
+    src_l = max(0, left_px - bp)
+    src_t = max(0, top_px - bp)
+    src_r = min(new_w, left_px + tw + bp)
+    src_b = min(new_h, top_px + th + bp)
+    piece = scaled.crop((src_l, src_t, src_r, src_b))
+    scaled.close()
+    paste_x = bp - (left_px - src_l)
+    paste_y = bp - (top_px - src_t)
+    out.paste(piece, (paste_x, paste_y))
+    piece.close()
+    return out
+
+
 def _load_item(
     path, dpi, item_mm, bleed, grayscale, brightness, preview, rotation, pdf_source,
-    fractions=None, stretch=False,
+    fractions=None, stretch=False, premade_bleed=None,
 ):
     page_no = None
     if pdf_source:
@@ -361,14 +396,20 @@ def _load_item(
                 raw = corrected.copy()
             if corrected is not opened:
                 corrected.close()
+    trimmed = ct.trim_safety_px(raw, 2)
+    if trimmed is not raw:
+        raw.close()
+        raw = trimmed
     if rotation:
         turned = raw.rotate(int(rotation) % 360, expand=True)
         if turned is not raw:
             raw.close()
         raw = turned
     target = (ct.mm_to_px(item_mm[0], dpi), ct.mm_to_px(item_mm[1], dpi))
+    use_premade = bool(bleed > 0 and premade_bleed)
     # Fractions are relative to the already-rotated image (same as CropView).
-    if fractions is not None:
+    # Premade bleed uses the full page boxes, so skip free-form crop there.
+    if fractions is not None and not use_premade:
         left, top, right, bottom = fractions
         iw, ih = raw.size
         box = (
@@ -380,17 +421,25 @@ def _load_item(
         cropped = raw.crop(box)
         raw.close()
         raw = cropped
-    # Stretch mode keeps the free-form crop and force-resizes; otherwise match orientation then fit.
-    if (
-        not stretch
-        and raw.width and raw.height
-        and (raw.width > raw.height) != (target[0] > target[1])
-    ):
-        turned = raw.rotate(90, expand=True)
+    if use_premade:
+        fitted = _finish_premade_bleed(raw, item_mm, bleed, dpi, premade_bleed)
         raw.close()
-        raw = turned
-    fitted = resize_pillow(raw, target, None, bool(stretch))
-    raw.close()
+    else:
+        # Stretch mode keeps the free-form crop and force-resizes; otherwise match orientation then fit.
+        if (
+            not stretch
+            and raw.width and raw.height
+            and (raw.width > raw.height) != (target[0] > target[1])
+        ):
+            turned = raw.rotate(90, expand=True)
+            raw.close()
+            raw = turned
+        fitted = resize_pillow(raw, target, None, bool(stretch))
+        raw.close()
+        if bleed > 0:
+            finished = ct.add_bleed_and_marks(fitted, bleed, dpi, False)
+            fitted.close()
+            fitted = finished
     if grayscale:
         gray = ImageOps.grayscale(fitted).convert("RGB")
         fitted.close()
@@ -399,10 +448,6 @@ def _load_item(
         adjusted = ImageEnhance.Brightness(fitted).enhance(int(brightness) / 100.0)
         fitted.close()
         fitted = adjusted
-    if bleed > 0:
-        finished = ct.add_bleed_and_marks(fitted, bleed, dpi, False)
-        fitted.close()
-        fitted = finished
     return fitted
 
 
@@ -617,6 +662,9 @@ def render_sheet(spec, assignments, back, preview=False, duplo_on=False):
     sheet = Image.new("RGB", (ct.mm_to_px(pw, dpi), ct.mm_to_px(ph, dpi)), "white")
     sources = spec.get("sources") or {}
     rotations = spec.get("rotations") or {}
+    premade_map = spec.get("premade_bleed") or {}
+    # Track paste origins so preview trim guides match the bitmap, not a second mm→px round.
+    paste_guides = []
     for slot, path in enumerate(assignments):
         if not path:
             continue
@@ -627,11 +675,16 @@ def render_sheet(spec, assignments, back, preview=False, duplo_on=False):
             path, dpi, (iw, ih), bleed, spec.get("grayscale"), spec.get("brightness", 100),
             preview, rotations.get(path, 0), sources.get(path), (spec.get("fractions") or {}).get(path),
             stretch=bool(spec.get("stretch")),
+            premade_bleed=premade_map.get(path),
         )
         try:
             tx = x0 + col * (iw + gap) - bleed
             ty = y0 + row * (ih + gap) - bleed
-            sheet.paste(item, (ct.mm_to_px(tx, dpi), ct.mm_to_px(ty, dpi)))
+            px = ct.mm_to_px(tx, dpi)
+            py = ct.mm_to_px(ty, dpi)
+            sheet.paste(item, (px, py))
+            if preview:
+                paste_guides.append((px, py, item.size[0], item.size[1]))
         finally:
             item.close()
     if spec.get("cut_marks"):
@@ -643,15 +696,15 @@ def render_sheet(spec, assignments, back, preview=False, duplo_on=False):
         _draw_duplo(sheet, spec, dpi)
     if preview:
         draw = ImageDraw.Draw(sheet)
-        for row in range(rows):
-            for col in range(cols):
-                left = x0 + col * (iw + gap)
-                top = y0 + row * (ih + gap)
-                draw.rectangle(
-                    (ct.mm_to_px(left, dpi), ct.mm_to_px(top, dpi),
-                     ct.mm_to_px(left + iw, dpi), ct.mm_to_px(top + ih, dpi)),
-                    outline=(0, 90, 210),
-                )
+        bp = ct.mm_to_px(bleed, dpi) if bleed > 0 else 0
+        for px, py, tile_w, tile_h in paste_guides:
+            # Trim is the content inset by the same bleed pixels baked into the tile.
+            left = px + bp
+            top = py + bp
+            right = px + max(bp, tile_w - bp) - 1
+            bottom = py + max(bp, tile_h - bp) - 1
+            if right > left and bottom > top:
+                draw.rectangle((left, top, right, bottom), outline=(0, 90, 210))
     return sheet
 
 
