@@ -805,31 +805,40 @@ class _CropGrid(QScrollArea):
 
 
 class _CollageView(QWidget):
-    """One sheet. Drag pans the crop; drag onto another photo swaps them."""
+    """Fill-page collage. Edge-drag resizes splits; interior drag pans crop; drop swaps."""
+
+    _BTN = 20
 
     def __init__(self, on_change):
         super().__init__()
         self._on_change = on_change
         self.setMinimumSize(320, 320)
+        self.setMouseTracking(True)
         self.image = QImage()
         self.paper = (210, 297)
         self.items = []
         self.keys = []
         self.crops = {}
+        self.edges = []
         self._drag = None
+        self._edge_drag = None
         self._selected = None
+        self._pan_dirty = False
 
-    def set_sheet(self, image, paper, items, keys, crops):
+    def set_sheet(self, image, paper, items, keys, crops, edges=None):
         self.image = image
         self.paper = paper
         self.items = items
         self.keys = keys
         self.crops = crops
+        self.edges = list(edges or [])
         self.update()
 
     def paintEvent(self, _event):
-        from PySide6.QtGui import QPainter, QColor, QPen
+        from PySide6.QtGui import QPainter, QColor, QPen, QFont
+        from PySide6.QtCore import QRect, QRectF
         painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing, True)
         painter.fillRect(self.rect(), QColor("#12121A"))
         if self.image.isNull():
             painter.setPen(QColor("#7878A0"))
@@ -837,12 +846,23 @@ class _CollageView(QWidget):
             painter.end()
             return
         ox, oy, dw, dh = self._fit()
-        painter.drawImage(__import__("PySide6.QtCore", fromlist=["QRect"]).QRect(ox, oy, dw, dh), self.image)
+        painter.drawImage(QRect(ox, oy, dw, dh), self.image)
         if self._selected is not None:
             box = self._box(self._selected)
             if box:
                 painter.setPen(QPen(QColor("#5B6BFF"), 2))
                 painter.drawRect(*box)
+                plus, minus = self._size_buttons(box)
+                for rect, label in ((plus, "+"), (minus, "−")):
+                    painter.setBrush(QColor(20, 22, 34, 210))
+                    painter.setPen(QPen(QColor("#5B6BFF"), 1))
+                    painter.drawRoundedRect(QRectF(*rect), 4, 4)
+                    painter.setPen(QColor("#F3F4F6"))
+                    font = QFont()
+                    font.setPixelSize(14)
+                    font.setBold(True)
+                    painter.setFont(font)
+                    painter.drawText(QRect(*rect), Qt.AlignCenter, label)
         painter.end()
 
     def _fit(self):
@@ -863,8 +883,31 @@ class _CollageView(QWidget):
                 )
         return None
 
+    def _size_buttons(self, box):
+        side = self._BTN
+        pad = 5
+        left, top, width, height = box
+        y = top + pad
+        plus = (left + width - pad - side * 2 - 4, y, side, side)
+        minus = (left + width - pad - side, y, side, side)
+        return plus, minus
+
+    def _hit_size_button(self, pos):
+        if self._selected is None:
+            return None
+        box = self._box(self._selected)
+        if not box:
+            return None
+        plus, minus = self._size_buttons(box)
+        px, py = pos.x(), pos.y()
+        for rect, tag in ((plus, "+"), (minus, "-")):
+            x, y, w, h = rect
+            if x <= px <= x + w and y <= py <= y + h:
+                return tag
+        return None
+
     def _hit(self, pos):
-        for item_index, x, y, w, h in self.items:
+        for item_index, _x, _y, _w, _h in self.items:
             box = self._box(item_index)
             if not box:
                 continue
@@ -873,24 +916,101 @@ class _CollageView(QWidget):
                 return item_index
         return None
 
+    def _hit_edge(self, pos):
+        if not self.edges or self.image.isNull():
+            return None
+        ox, oy, dw, dh = self._fit()
+        pw, ph = max(0.1, float(self.paper[0])), max(0.1, float(self.paper[1]))
+        thresh = 7
+        for edge in self.edges:
+            gap = max(0.0, float(edge.get("gap", 0.0)))
+            if edge["axis"] == "v":
+                x0 = ox + float(edge["x"]) / pw * dw
+                x1 = ox + (float(edge["x"]) + gap) / pw * dw
+                y0 = oy + float(edge["y"]) / ph * dh
+                y1 = oy + (float(edge["y"]) + float(edge["length"])) / ph * dh
+                mid = 0.5 * (x0 + x1)
+                if abs(pos.x() - mid) <= max(thresh, abs(x1 - x0) * 0.5 + 2) and y0 - 2 <= pos.y() <= y1 + 2:
+                    return edge
+            else:
+                y0 = oy + float(edge["y"]) / ph * dh
+                y1 = oy + (float(edge["y"]) + gap) / ph * dh
+                x0 = ox + float(edge["x"]) / pw * dw
+                x1 = ox + (float(edge["x"]) + float(edge["length"])) / pw * dw
+                mid = 0.5 * (y0 + y1)
+                if abs(pos.y() - mid) <= max(thresh, abs(y1 - y0) * 0.5 + 2) and x0 - 2 <= pos.x() <= x1 + 2:
+                    return edge
+        return None
+
+    def _notify_select(self):
+        self._on_change(select=self._selected)
+
     def mousePressEvent(self, event):
-        index = self._hit(event.position().toPoint())
+        pos = event.position().toPoint()
+        btn = self._hit_size_button(pos)
+        if btn is not None and self._selected is not None and self._selected < len(self.keys):
+            key = self.keys[self._selected]
+            crop = dict(self.crops.get(key) or {"cx": 0.5, "cy": 0.5, "zoom": 1.0})
+            step = 1.08 if btn == "+" else 1 / 1.08
+            crop["zoom"] = min(4.0, max(1.0, float(crop.get("zoom", 1.0)) * step))
+            self.crops[key] = crop
+            self._on_change(crop_zoom=True)
+            return
+        edge = self._hit_edge(pos)
+        if edge is not None:
+            span = max(0.1, float(edge.get("span", 1.0)))
+            frac = float(edge.get("frac", 0.5))
+            if edge["axis"] == "v":
+                origin = float(edge["x"]) - frac * span
+            else:
+                origin = float(edge["y"]) - frac * span
+            self._edge_drag = {
+                "path": tuple(edge.get("path") or ()),
+                "axis": edge["axis"],
+                "origin": origin,
+                "span": span,
+            }
+            self._drag = None
+            self.setCursor(Qt.SizeHorCursor if edge["axis"] == "v" else Qt.SizeVerCursor)
+            self.update()
+            return
+        index = self._hit(pos)
         self._selected = index
+        self._notify_select()
         if index is None or index >= len(self.keys):
             self._drag = None
             self.update()
             return
         key = self.keys[index]
         crop = dict(self.crops.get(key) or {"cx": 0.5, "cy": 0.5, "zoom": 1.0})
-        self._drag = (index, event.position().toPoint(), crop, None)
+        self._drag = (index, pos, crop, None)
         self.update()
 
     def mouseMoveEvent(self, event):
+        pos = event.position().toPoint()
+        if self._edge_drag:
+            ox, oy, dw, dh = self._fit()
+            pw, ph = max(0.1, float(self.paper[0])), max(0.1, float(self.paper[1]))
+            if self._edge_drag["axis"] == "v":
+                mouse_mm = (pos.x() - ox) / max(1, dw) * pw
+            else:
+                mouse_mm = (pos.y() - oy) / max(1, dh) * ph
+            frac = (mouse_mm - self._edge_drag["origin"]) / self._edge_drag["span"]
+            self._on_change(split=(self._edge_drag["path"], frac))
+            return
         if not self._drag:
+            if self._hit_size_button(pos):
+                self.setCursor(Qt.PointingHandCursor)
+            else:
+                edge = self._hit_edge(pos)
+                if edge is not None:
+                    self.setCursor(Qt.SizeHorCursor if edge["axis"] == "v" else Qt.SizeVerCursor)
+                else:
+                    self.setCursor(Qt.ArrowCursor)
             return
         index, start, crop, _swap = self._drag
-        other = self._hit(event.position().toPoint())
-        if other is not None and other != index and (event.position().toPoint() - start).manhattanLength() > 18:
+        other = self._hit(pos)
+        if other is not None and other != index and (pos - start).manhattanLength() > 18:
             self._drag = (index, start, crop, other)
             return
         box = self._box(index)
@@ -904,11 +1024,21 @@ class _CollageView(QWidget):
             "zoom": crop.get("zoom", 1.0),
         }
         self.crops[self.keys[index]] = moved
-        self._on_change()
+        # Throttle full re-renders while panning; mark dirty for release flush.
+        self._pan_dirty = True
+        self._on_change(pan=True)
 
     def mouseReleaseEvent(self, _event):
+        if self._edge_drag:
+            self._edge_drag = None
+            self.setCursor(Qt.ArrowCursor)
+            self._on_change()
+            return
         if self._drag and self._drag[3] is not None:
             self._on_change(self._drag[0], self._drag[3])
+        elif self._pan_dirty:
+            self._pan_dirty = False
+            self._on_change()
         self._drag = None
 
     def wheelEvent(self, event):
@@ -921,6 +1051,7 @@ class _CollageView(QWidget):
         crop["zoom"] = min(4.0, max(1.0, float(crop.get("zoom", 1.0)) * step))
         self.crops[key] = crop
         self._selected = index
+        self._notify_select()
         self._on_change()
         event.accept()
 
@@ -967,6 +1098,14 @@ class ImposeWorkspace:
         self._loading_layout = False
         self._loading_booklet = False
         self._placements = []
+        self._collage_tree = None
+        self._collage_edges = []
+        self._collage_inspector_lock = False
+        self._collage_preview_gen = 0
+        self._collage_pan_timer = QTimer()
+        self._collage_pan_timer.setSingleShot(True)
+        self._collage_pan_timer.setInterval(70)
+        self._collage_pan_timer.timeout.connect(self._preview)
         self.source_visible = False
         self.duplo = {
             "barcode": False,
@@ -1712,31 +1851,47 @@ class ImposeWorkspace:
         form.setContentsMargins(0, 0, 0, 0)
         form.setSpacing(8)
         self.col_paper = self._paper_combo()
+        self.col_paper.addItem("Custom…")
+        self.col_paper.currentTextChanged.connect(self._sync_collage_custom_paper)
         self.col_orient = QComboBox()
         self.col_orient.addItems(["Portrait", "Landscape"])
         self.col_orient.currentIndexChanged.connect(self._schedule)
-        self.col_mode = QComboBox()
-        self.col_mode.addItems(["Fit page", "Photo size"])
-        self.col_mode.currentIndexChanged.connect(self._schedule)
+        self.col_custom_paper_row = QWidget()
+        custom_row = QHBoxLayout(self.col_custom_paper_row)
+        custom_row.setContentsMargins(0, 0, 0, 0)
+        custom_row.setSpacing(8)
+        self.col_paper_w = self._mm_spin(210)
+        self.col_paper_h = self._mm_spin(297)
+        custom_row.addWidget(_labeled("Width", self.col_paper_w), 1)
+        custom_row.addWidget(_labeled("Height", self.col_paper_h), 1)
+        self.col_custom_paper_row.hide()
         self.gap = self._spin(3, 0.5, 40)
         self.margin = self._spin(5, 0.5, 40)
-        self.photo_w = self._spin(100)
-        self.photo_h = self._spin(70)
         self.col_dpi = QComboBox()
         self.col_dpi.addItems(["150", "300", "600"])
         self.col_dpi.setCurrentText("300")
+        self.col_dpi.currentIndexChanged.connect(self._schedule)
+        self.col_scale = self._spin(100, 5, 400)
+        self.col_scale.setDecimals(0)
+        self.col_scale.valueChanged.disconnect()
+        self.col_scale.valueChanged.connect(self._store_collage_scale)
         self.zoom = self._spin(1, 0.1, 4)
         self.zoom.setDecimals(2)
+        self.zoom.valueChanged.disconnect()
         self.zoom.valueChanged.connect(self._store_zoom)
+        self.col_reset = button("Reset layout", "ghost")
+        self.col_reset.clicked.connect(self._reset_collage_layout)
         form.addWidget(group_card(
             "Collage",
             pair(_labeled("Paper", self.col_paper), _labeled("Orientation", self.col_orient)),
-            _labeled("Mode", self.col_mode),
+            self.col_custom_paper_row,
             pair(_labeled("Gap", self.gap), _labeled("Margin", self.margin)),
-            pair(_labeled("Photo width", self.photo_w), _labeled("Photo height", self.photo_h)),
-            pair(_labeled("DPI", self.col_dpi), _labeled("Zoom", self.zoom)),
+            _labeled("DPI", self.col_dpi),
+            pair(_labeled("Scale %", self.col_scale), _labeled("Crop zoom", self.zoom)),
+            self.col_reset,
         ))
         form.addStretch(1)
+        self._sync_collage_custom_paper()
         return page
 
     def _cut_form(self):
@@ -1822,6 +1977,11 @@ class ImposeWorkspace:
     def _schedule(self, *_args):
         if self._loading_layout:
             return
+        # Collage interactions need a snappier refresh than print-layout.
+        if self.mode.currentIndex() == self._COLLAGE:
+            self._preview_timer.setInterval(55)
+        else:
+            self._preview_timer.setInterval(180)
         self._preview_timer.start()
 
     def _apply_preset(self):
@@ -1854,11 +2014,82 @@ class ImposeWorkspace:
             self.back_file.hide()
         self._schedule()
 
-    def _store_zoom(self, value):
-        if not self.jobs:
+    def _collage_paper_mm(self):
+        name = self.col_paper.currentText()
+        pair = None
+        if name == "Custom…":
+            pair = (self.col_paper_w.value(), self.col_paper_h.value())
+        return paper_mm(name, self.col_orient.currentText(), pair)
+
+    def _sync_collage_custom_paper(self, _name=None):
+        self.col_custom_paper_row.setVisible(self.col_paper.currentText() == "Custom…")
+
+    def _selected_collage_key(self):
+        index = getattr(self.collage, "_selected", None)
+        if index is None or index < 0 or index >= len(self.jobs):
+            return None
+        return self.jobs[index]["key"]
+
+    def _sync_collage_inspector(self):
+        if not hasattr(self, "col_scale") or not hasattr(self, "zoom"):
             return
-        self.crops[self.jobs[0]["key"]] = {"cx": 0.5, "cy": 0.5, "zoom": float(value)}
+        key = self._selected_collage_key()
+        self._collage_inspector_lock = True
+        try:
+            if key is None:
+                self.col_scale.setEnabled(False)
+                self.zoom.setEnabled(False)
+                return
+            self.col_scale.setEnabled(True)
+            self.zoom.setEnabled(True)
+            weight = collage_engine.leaf_weight(self._collage_tree, key, 1.0)
+            self.col_scale.setValue(round(weight * 100))
+            crop = self.crops.get(key) or {"cx": 0.5, "cy": 0.5, "zoom": 1.0}
+            self.zoom.setValue(float(crop.get("zoom", 1.0)))
+        finally:
+            self._collage_inspector_lock = False
+
+    def _store_collage_scale(self, value):
+        if self._collage_inspector_lock:
+            return
+        key = self._selected_collage_key()
+        if not key:
+            return
+        self._collage_tree = collage_engine.set_leaf_weight(
+            self._collage_tree or collage_engine.build_tree([job["key"] for job in self.jobs]),
+            key,
+            float(value) / 100.0,
+        )
         self._schedule()
+
+    def _store_zoom(self, value):
+        if self._collage_inspector_lock:
+            return
+        key = self._selected_collage_key()
+        if not key:
+            return
+        crop = dict(self.crops.get(key) or {"cx": 0.5, "cy": 0.5, "zoom": 1.0})
+        crop["zoom"] = float(value)
+        self.crops[key] = crop
+        self._schedule()
+
+    def _reset_collage_layout(self):
+        keys = [job["key"] for job in self.jobs]
+        self._collage_tree = collage_engine.ensure_tree(None, keys, reset_weights=True)
+        self._sync_collage_inspector()
+        self._schedule()
+
+    def _collage_items(self, jobs=None):
+        jobs = jobs if jobs is not None else self.jobs
+        keys = [job["key"] for job in jobs]
+        paper = self._collage_paper_mm()
+        self._collage_tree = collage_engine.ensure_tree(self._collage_tree, keys)
+        items, edges = collage_engine.layout_tree(
+            self._collage_tree, paper, self.gap.value(), self.margin.value(), keys,
+        )
+        self._placements = items
+        self._collage_edges = edges
+        return paper, keys, items, edges
 
     def on_show(self):
         self.reload_print_layouts()
@@ -1890,6 +2121,9 @@ class ImposeWorkspace:
         self.crops.clear()
         self.rotations.clear()
         self._thumbs.clear()
+        self._collage_tree = None
+        self._collage_edges = []
+        collage_engine.clear_preview_cache()
         self.sources.rebuild([], 1, self._store_fraction)
         self._fit_source_column()
         self.source_visible = False
@@ -2404,10 +2638,38 @@ class ImposeWorkspace:
         self.zoom_label.setText(f"{int(round(self.sheet_zoom * 100))}%")
         self.board.set_zoom(self.sheet_zoom)
 
-    def _collage_changed(self, left=None, right=None):
+    def _collage_changed(self, left=None, right=None, split=None, select=None, nudge=None, pan=False, crop_zoom=False):
+        if select is not None and left is None and right is None and split is None and not crop_zoom and nudge is None:
+            self._sync_collage_inspector()
+            self.collage.update()
+            return
+        if crop_zoom:
+            self._sync_collage_inspector()
+            self._schedule()
+            return
+        if split is not None:
+            path, frac = split
+            keys = [job["key"] for job in self.jobs]
+            self._collage_tree = collage_engine.ensure_tree(self._collage_tree, keys)
+            self._collage_tree = collage_engine.set_split_fraction(self._collage_tree, path, frac)
+            self._sync_collage_inspector()
+            self._schedule()
+            return
         if left is not None and right is not None and left < len(self.jobs) and right < len(self.jobs):
+            key_a = self.jobs[left]["key"]
+            key_b = self.jobs[right]["key"]
+            keys_now = [job["key"] for job in self.jobs]
+            self._collage_tree = collage_engine.ensure_tree(self._collage_tree, keys_now)
+            self._collage_tree = collage_engine.swap_leaf_keys(self._collage_tree, key_a, key_b)
             self.jobs[left], self.jobs[right] = self.jobs[right], self.jobs[left]
             self._fill_sources()
+            self._sync_collage_inspector()
+            self._schedule()
+            return
+        if pan:
+            # Coalesce crop-pan updates so we don't spawn a worker every mouse move.
+            self._collage_pan_timer.start()
+            return
         self._schedule()
 
     def _spec(self):
@@ -2544,7 +2806,10 @@ class ImposeWorkspace:
             self.board.set_sheets([])
             self.polaroid_preview.setText("Add photos to preview the first sheet")
             self.polaroid_preview.setPixmap(QPixmap())
-            self.collage.set_sheet(QImage(), (1, 1), [], [], self.crops)
+            self._collage_tree = None
+            self._collage_edges = []
+            self.collage.set_sheet(QImage(), (1, 1), [], [], self.crops, [])
+            self._sync_collage_inspector()
             self._set_note("")
             if mode == self._LAYOUT:
                 fits, gw, gh, pw, ph = self._layout_fit()
@@ -2608,20 +2873,18 @@ class ImposeWorkspace:
 
             self._run_preview(work_ok)
         else:
-            paper = paper_mm(self.col_paper.currentText(), self.col_orient.currentText())
-            aspects = [_aspect(job) for job in jobs]
-            items = collage_engine.placements(
-                len(jobs), aspects, paper, self.col_mode.currentText(),
-                self.gap.value(), self.margin.value(), (self.photo_w.value(), self.photo_h.value()),
-            )
-            self._placements = items
+            paper, keys, items, edges = self._collage_items(jobs)
+            crops = dict(self.crops)
+            sources = sources_of(jobs)
+            self._collage_preview_gen += 1
+            gen = self._collage_preview_gen
 
             def work():
                 sheet = collage_engine.render_sheet(
-                    [job["key"] for job in jobs], paper, items, 48, (255, 255, 255),
-                    self.crops, True, sources_of(jobs),
+                    keys, paper, items, 40, (255, 255, 255),
+                    crops, True, sources,
                 )
-                return paper, items, [job["key"] for job in jobs], pixmap_bytes(sheet)
+                return gen, paper, items, keys, edges, collage_engine.preview_bytes(sheet)
 
             self._run_preview(work)
 
@@ -2730,11 +2993,20 @@ class ImposeWorkspace:
                 self.board.set_sheets(sheets)
                 self._set_note("")
                 return
-            if mode == self._COLLAGE and len(result) == 4:
-                paper, items, keys, data = result
+            if mode == self._COLLAGE and len(result) >= 5:
+                if len(result) == 6:
+                    gen, paper, items, keys, edges, data = result
+                    if gen != self._collage_preview_gen:
+                        return
+                elif len(result) == 5:
+                    paper, items, keys, edges, data = result
+                else:
+                    paper, items, keys, data = result
+                    edges = self._collage_edges
                 image = QImage()
                 image.loadFromData(data)
-                self.collage.set_sheet(image, paper, items, keys, self.crops)
+                self.collage.set_sheet(image, paper, items, keys, self.crops, edges)
+                self._sync_collage_inspector()
                 self._set_note("")
                 return
             text, data = result
@@ -3054,6 +3326,10 @@ class ImposeWorkspace:
             return
         self.export_btn.setEnabled(False)
         jobs = list(self.jobs)
+        collage_pack = None
+        if mode == self._COLLAGE:
+            paper, keys, items, _edges = self._collage_items(jobs)
+            collage_pack = (paper, keys, items, int(self.col_dpi.currentText()), dict(self.crops), sources_of(jobs))
 
         def work():
             if mode == self._LAYOUT:
@@ -3068,16 +3344,8 @@ class ImposeWorkspace:
                     [job["key"] for job in jobs], dest, layout, frame,
                     self.pol_marks.currentText(), self.rotations, _path_sources(jobs), 300, self.fractions,
                 )
-            paper = paper_mm(self.col_paper.currentText(), self.col_orient.currentText())
-            aspects = [_aspect(job) for job in jobs]
-            items = collage_engine.placements(
-                len(jobs), aspects, paper, self.col_mode.currentText(),
-                self.gap.value(), self.margin.value(), (self.photo_w.value(), self.photo_h.value()),
-            )
-            collage_engine.write_pdf(
-                [job["key"] for job in jobs], dest, paper, items, int(self.col_dpi.currentText()),
-                (255, 255, 255), self.crops, sources_of(jobs),
-            )
+            paper, keys, items, dpi, crops, sources = collage_pack
+            collage_engine.write_pdf(keys, dest, paper, items, dpi, (255, 255, 255), crops, sources)
             return 1
 
         def done(count):
@@ -3094,17 +3362,15 @@ class ImposeWorkspace:
         if not dest:
             return
         jobs = list(self.jobs)
-        paper = paper_mm(self.col_paper.currentText(), self.col_orient.currentText())
-        aspects = [_aspect(job) for job in jobs]
-        items = collage_engine.placements(
-            len(jobs), aspects, paper, self.col_mode.currentText(),
-            self.gap.value(), self.margin.value(), (self.photo_w.value(), self.photo_h.value()),
-        )
+        paper, keys, items, _edges = self._collage_items(jobs)
+        dpi = int(self.col_dpi.currentText())
+        crops = dict(self.crops)
+        sources = sources_of(jobs)
 
         def work():
             collage_engine.write_jpeg(
-                [job["key"] for job in jobs], dest, paper, items, int(self.col_dpi.currentText()),
-                (255, 255, 255), self.crops, 90, sources_of(jobs),
+                keys, dest, paper, items, dpi,
+                (255, 255, 255), crops, 90, sources,
             )
 
         self._signals.append(run_bg(work, lambda _r: QMessageBox.information(self.canvas, "Done", dest), self._failed, self.canvas))
